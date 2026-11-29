@@ -1,4 +1,5 @@
 import time
+from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
@@ -13,7 +14,7 @@ def load_model():
 
 try:
     model, history_scores, features = load_model()
-    if len(history_scores) == 0 or not np.isfinite(history_scores).all() or not np.issubdtype(history_scores.dtype, np.number):
+    if len(history_scores) == 0 or not np.issubdtype(history_scores.dtype, np.number) or not np.isfinite(history_scores).all():
         raise ValueError('Historical scores are missing or invalid.')
 except Exception:
     st.error('Monitoring unavailable: the trained model or historical scores could not be loaded. Contact the app owner; do not treat transactions as cleared.')
@@ -40,7 +41,7 @@ def validate(values):
         if not np.isfinite(number):
             errors.append(f'{label}: missing or not finite.')
         elif number in PLACEHOLDERS.get(field, []):
-            errors.append(f'{label}: {number:g} is a documented missing-value code in this demo.')
+            errors.append(f'{label}: {number:g} is a configured missing-value placeholder for this demo.')
         elif number < 0 or (field in FIELDS[:2] and number == 0):
             errors.append(f'{label}: must be positive.' if field in FIELDS[:2] else f'{label}: cannot be negative.')
         elif field in [FIELDS[2], FIELDS[4]] and not number.is_integer():
@@ -111,55 +112,66 @@ with tab1:
                 st.error('NOT SCORED — model could not process this record. Verify the source data and contact the app owner; do not treat it as cleared.')
 
 with tab2:
-    st.write('Scores synthetic transactions from new_transactions.csv, one at a time.')
+    st.write('Upload a CSV of synthetic transactions to check data quality and score valid records.')
+    st.caption('Invalid records are never marked as cleared. This demo does not test for data drift.')
+    uploaded = st.file_uploader('Transaction CSV', type=['csv'], help='Required: transaction_id and the five transaction fields. Use the sample below to test validation.')
+    st.download_button('Download synthetic test CSV', data=Path('sample_transactions.csv').read_bytes(), file_name='sample_transactions.csv', mime='text/csv')
     speed = st.select_slider('Speed', options=['Slow', 'Medium', 'Fast'], value='Medium')
     pause = {'Slow': 0.5, 'Medium': 0.15, 'Fast': 0.02}[speed]
     if st.button('Start the stream'):
+        if uploaded is None:
+            st.error('STREAM NOT STARTED — upload a transaction CSV first. No records were scored.')
+            st.stop()
         try:
-            stream = pd.read_csv('new_transactions.csv')
-        except (OSError, pd.errors.ParserError, UnicodeError) as exc:
-            st.error('STREAM NOT STARTED — transaction CSV is missing or unreadable. Ask the app owner to provide a valid new_transactions.csv and retry. No records were cleared.')
+            # Keep IDs as text; retain missing values for per-record validation.
+            stream = pd.read_csv(uploaded, dtype={'transaction_id': str})
+        except (OSError, ValueError, pd.errors.ParserError, UnicodeError):
+            st.error('STREAM NOT STARTED — CSV is unreadable. Check the file format and upload it again. No records were scored.')
             st.stop()
         if stream.empty:
-            st.error('STREAM NOT STARTED — CSV has no transactions. Provide a nonempty file and retry; no records were cleared.')
-            st.stop()
-        if not stream.columns.is_unique:
-            st.error('STREAM NOT STARTED — duplicate CSV column names. Correct the file and retry; no records were cleared.')
+            st.error('STREAM NOT STARTED — the CSV contains no transactions. Upload a nonempty file.')
             st.stop()
         required = FIELDS + ['transaction_id']
         missing = [c for c in required if c not in stream.columns]
         if missing:
-            st.error('STREAM NOT STARTED — missing required columns: ' + ', '.join(missing) + '. Correct the CSV and retry; no records were cleared.')
+            st.error('STREAM NOT STARTED — missing columns: ' + ', '.join(missing) + '. Fix the CSV and retry. No records were scored.')
             st.stop()
-        if stream['transaction_id'].isna().any() or stream['transaction_id'].astype(str).str.strip().eq('').any() or stream['transaction_id'].duplicated().any():
-            st.error('STREAM NOT STARTED — transaction IDs are missing or duplicated. Fix the IDs and retry so every case can be traced; no records were cleared.')
+        ids = stream['transaction_id'].astype('string')
+        if ids.isna().any() or ids.str.strip().eq('').any() or ids.duplicated().any():
+            st.error('STREAM NOT STARTED — transaction IDs must be present and unique. Correct the file and retry.')
             st.stop()
         flagged, unscored, checked = [], [], 0
-        box, counts, table = st.empty(), st.empty(), st.empty()
+        box, counts = st.empty(), st.empty()
         for i, r in stream.iterrows():
             values = r.to_dict()
             errors = validate(values)
             if errors:
-                unscored.append({'id': r['transaction_id'], 'reason': '; '.join(errors)})
-                box.error(f"{r['transaction_id']}: NOT SCORED — data issue. Correct source data and resubmit for review. " + '; '.join(errors))
+                unscored.append({'transaction_id': r['transaction_id'], 'reason': '; '.join(errors), **{f: r[f] for f in FIELDS}})
+                box.error(f"{r['transaction_id']}: NOT SCORED — " + '; '.join(errors) + ' Correct the source record and resubmit; escalate unresolved cases.')
             else:
                 try:
                     s = score(values)
                     checked += 1
                     if s > cutoff:
-                        flagged.append({'id': r['transaction_id'], 'amount': r['amount'], 'score': round(s, 3)})
+                        flagged.append({'transaction_id': r['transaction_id'], 'amount': r['amount'], 'score': round(s, 3)})
                     with box.container():
                         show_result(s, cutoff, prefix=f"{r['transaction_id']}: ")
                 except Exception:
-                    unscored.append({'id': r['transaction_id'], 'reason': 'Model scoring error'})
+                    unscored.append({'transaction_id': r['transaction_id'], 'reason': 'Model scoring error; contact app owner', **{f: r[f] for f in FIELDS}})
                     box.error(f"{r['transaction_id']}: NOT SCORED — model error. Escalate for manual review and contact the app owner.")
             counts.write(f'Processed {i + 1} of {len(stream)} | Scored: {checked} | Flagged: {len(flagged)} | Not scored: {len(unscored)}')
-            if flagged:
-                table.dataframe(pd.DataFrame(flagged), hide_index=True)
             time.sleep(pause)
+        st.subheader('Batch results')
+        a, b, c = st.columns(3)
+        a.metric('Scored', checked)
+        b.metric('Needs review', len(flagged))
+        c.metric('Not scored', len(unscored))
+        if flagged:
+            st.write('**Transactions flagged for human review**')
+            st.dataframe(pd.DataFrame(flagged), hide_index=True)
         if unscored:
-            st.error(f'{len(unscored)} transaction(s) were NOT scored. Correct the data and resubmit; escalate unresolved cases for manual review.')
-            st.dataframe(pd.DataFrame(unscored), hide_index=True)
-        st.info(f'Stream finished: {checked} scored, {len(flagged)} flagged, {len(unscored)} unscored. A model flag is not a fraud determination.')
-        if 'needs_review' in stream.columns and not unscored:
-            st.caption('Synthetic demonstration labels are available for separate evaluation; they are not shown as confirmed fraud decisions.')
+            st.error(f'{len(unscored)} transaction(s) were not scored. Correct and resubmit these records; escalate unresolved cases for manual review.')
+            rejected = pd.DataFrame(unscored)
+            st.dataframe(rejected, hide_index=True)
+            st.download_button('Download rejected records with reasons', rejected.to_csv(index=False).encode('utf-8'), file_name='rejected_transactions.csv', mime='text/csv')
+        st.info(f'Finished: {checked} scored, {len(flagged)} flagged, {len(unscored)} not scored. No unscored record is treated as cleared.')
