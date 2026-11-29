@@ -1,0 +1,11 @@
+transaction_id,amount,customer_typical_amount,transactions_last_hour,minutes_since_previous,account_age_days,test_note
+T001,60,50,1,30,700,Valid ordinary transaction
+T002,120,60,1,90,400,Contradictory history
+T003,80,50,999,15,500,Demo placeholder
+T004,70,55,unknown,20,350,Categorical value in numeric field
+T005,100,,1,10,120,Missing typical amount
+T006,45,50,0,120,250,Valid no recent previous transactions
+T007,200,0,1,20,80,Zero typical amount
+T008,100,50,0,15,100,Contradictory history
+T009,900,100,2,5,600,Valid but unusual amount
+T010,75,60,2,40,365,Valid multiple recent transactions
